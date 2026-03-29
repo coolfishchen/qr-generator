@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+import sys
+import qrcode
+import os
+import pyperclip
+import oss2
+import uuid
+import subprocess
+import tempfile
+import configparser
+from datetime import datetime
+
+MAX_TEXT_SIZE = 2048
+
+CONFIG_FILE = os.path.expanduser('~/.qrconfig')
+
+def load_config():
+    config = configparser.ConfigParser()
+    if os.path.exists(CONFIG_FILE):
+        config.read(CONFIG_FILE)
+        return {
+            'access_key_id': config.get('oss', 'access_key_id', fallback=''),
+            'access_key_secret': config.get('oss', 'access_key_secret', fallback=''),
+            'region': config.get('oss', 'region', fallback=''),
+            'bucket': config.get('oss', 'bucket', fallback='')
+        }
+    return None
+
+def upload_to_oss(content, filename=None):
+    config = load_config()
+    if not config or not config['access_key_id']:
+        print("错误: OSS 未配置，请检查 .qrconfig 文件")
+        sys.exit(1)
+    
+    auth = oss2.Auth(config['access_key_id'], config['access_key_secret'])
+    endpoint = f"https://{config['region']}.aliyuncs.com"
+    bucket = oss2.Bucket(auth, endpoint, config['bucket'])
+    
+    if not filename:
+        ext = '.txt'
+        filename = f"qr/{datetime.now().strftime('%Y%m%d')}/{uuid.uuid4().hex}{ext}"
+    
+    if isinstance(content, str):
+        content = content.encode('utf-8')
+    
+    bucket.put_object(filename, content)
+    
+    url = bucket.sign_url('GET', filename, 3600 * 24 * 7)
+    return url
+
+def get_clipboard_image():
+    try:
+        result = subprocess.run(
+            ['osascript', '-e', 'clipboard info'],
+            capture_output=True,
+            text=True
+        )
+        if 'PNGf' not in result.stdout and 'TIFF' not in result.stdout:
+            return None
+        
+        tmp_path = f"/tmp/qr_clipboard_{uuid.uuid4().hex}.png"
+        
+        script = f'''
+        try
+            set theData to the clipboard as «class PNGf»
+            set theFile to open for access POSIX file "{tmp_path}" with write permission
+            set eof of theFile to 0
+            write theData to theFile
+            close access theFile
+        on error
+            try
+                set theData to the clipboard as «class TIFF»
+                set theFile to open for access POSIX file "{tmp_path}" with write permission
+                set eof of theFile to 0
+                write theData to theFile
+                close access theFile
+            end try
+        end try
+        '''
+        
+        result = subprocess.run(['osascript', '-e', script], capture_output=True)
+        
+        if result.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+            with open(tmp_path, 'rb') as f:
+                data = f.read()
+            os.unlink(tmp_path)
+            return data
+        elif os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+    except Exception:
+        pass
+    return None
+
+def upload_file_to_oss(filepath):
+    if not os.path.exists(filepath):
+        print(f"错误: 文件不存在 - {filepath}")
+        sys.exit(1)
+    
+    if not os.path.isfile(filepath):
+        print(f"错误: 不是文件 - {filepath}")
+        sys.exit(1)
+    
+    filesize = os.path.getsize(filepath)
+    print(f"文件大小: {filesize / 1024:.2f} KB")
+    
+    ext = os.path.splitext(filepath)[1] or '.bin'
+    basename = os.path.basename(filepath)
+    filename = f"qr/{datetime.now().strftime('%Y%m%d')}/{uuid.uuid4().hex}{ext}"
+    
+    config = load_config()
+    if not config or not config['access_key_id']:
+        print("错误: OSS 未配置，请检查 .qrconfig 文件")
+        sys.exit(1)
+    
+    auth = oss2.Auth(config['access_key_id'], config['access_key_secret'])
+    endpoint = f"https://{config['region']}.aliyuncs.com"
+    bucket = oss2.Bucket(auth, endpoint, config['bucket'])
+    
+    print(f"正在上传文件...")
+    
+    with open(filepath, 'rb') as f:
+        bucket.put_object(filename, f)
+    
+    url = bucket.sign_url('GET', filename, 3600 * 24 * 7)
+    
+    print(f"文件名: {basename}")
+    print(f"已上传到: {url}\n")
+    return url
+
+def print_qr(text):
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(text)
+    qr.make(fit=True)
+    qr.print_ascii(invert=True)
+
+def print_usage():
+    print("用法:")
+    print("  qr <文本>              为指定文本生成二维码")
+    print("  qr -c, --clipboard     从剪贴板读取内容生成二维码")
+    print("  qr -f, --file <文件>   上传文件到 OSS 并生成二维码")
+    print("  echo '文本' | qr       从管道读取内容生成二维码")
+    print("  qr                     交互模式")
+    sys.exit(1)
+
+def process_clipboard():
+    image_data = get_clipboard_image()
+    if image_data:
+        print("检测到剪贴板图片，正在上传到 OSS...")
+        filename = f"qr/{datetime.now().strftime('%Y%m%d')}/{uuid.uuid4().hex}.png"
+        url = upload_to_oss(image_data, filename)
+        print(f"已上传到: {url}\n")
+        print_qr(url)
+        return
+    
+    try:
+        text = pyperclip.paste().strip()
+    except Exception as e:
+        print(f"错误: 无法读取剪贴板 - {e}")
+        sys.exit(1)
+    
+    if not text:
+        print("错误: 剪贴板为空")
+        sys.exit(1)
+    
+    if len(text.encode('utf-8')) > MAX_TEXT_SIZE:
+        print(f"剪贴板文本超过 {MAX_TEXT_SIZE} 字节，正在上传到 OSS...")
+        url = upload_to_oss(text)
+        print(f"已上传到: {url}\n")
+        print_qr(url)
+    else:
+        print_qr(text)
+
+def main():
+    if len(sys.argv) > 1:
+        if sys.argv[1] in ["-c", "--clipboard"]:
+            process_clipboard()
+            return
+        elif sys.argv[1] in ["-f", "--file"]:
+            if len(sys.argv) < 3:
+                print("错误: 请指定文件路径")
+                print("用法: qr -f <文件路径>")
+                sys.exit(1)
+            filepath = sys.argv[2]
+            url = upload_file_to_oss(filepath)
+            print_qr(url)
+            return
+        elif sys.argv[1] in ["-h", "--help"]:
+            print_usage()
+        elif sys.argv[1] == "-":
+            text = sys.stdin.read().strip()
+        else:
+            text = " ".join(sys.argv[1:])
+        
+        if text:
+            if len(text.encode('utf-8')) > MAX_TEXT_SIZE:
+                print(f"文本超过 {MAX_TEXT_SIZE} 字节，正在上传到 OSS...")
+                url = upload_to_oss(text)
+                print(f"已上传到: {url}\n")
+                print_qr(url)
+            else:
+                print_qr(text)
+            return
+        else:
+            print("错误: 没有输入文本")
+            sys.exit(1)
+    
+    if not sys.stdin.isatty():
+        text = sys.stdin.read().strip()
+        if text:
+            if len(text.encode('utf-8')) > MAX_TEXT_SIZE:
+                print(f"文本超过 {MAX_TEXT_SIZE} 字节，正在上传到 OSS...")
+                url = upload_to_oss(text)
+                print(f"已上传到: {url}\n")
+                print_qr(url)
+            else:
+                print_qr(text)
+            return
+
+    print("╔═══════════════════════════════════╗")
+    print("║     终端二维码生成器 (交互模式)    ║")
+    print("╚═══════════════════════════════════╝")
+    print("输入文本生成二维码，按 Ctrl+C 退出\n")
+
+    while True:
+        try:
+            text = input("请输入文本> ").strip()
+            if not text:
+                print("请输入内容\n")
+                continue
+            
+            print()
+            if len(text.encode('utf-8')) > MAX_TEXT_SIZE:
+                print(f"文本超过 {MAX_TEXT_SIZE} 字节，正在上传到 OSS...")
+                url = upload_to_oss(text)
+                print(f"已上传到: {url}\n")
+                print_qr(url)
+            else:
+                print_qr(text)
+            print()
+        except KeyboardInterrupt:
+            print("\n\n再见!")
+            sys.exit(0)
+        except EOFError:
+            print("\n\n再见!")
+            sys.exit(0)
+
+if __name__ == "__main__":
+    main()
